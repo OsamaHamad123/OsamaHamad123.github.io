@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Isolating multi-branch data with 76 Postgres RLS policies · Osama Hamad</title>
+<meta name="description" content="How a Next.js and PostgreSQL system keeps each branch's data separate twice: in the application and with 76 Row Level Security policies that the app's database role cannot bypass.">
+<link rel="canonical" href="https://osamahamad123.github.io/articles/multi-branch-rls.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Osama Hamad">
+<meta property="og:title" content="Isolating multi-branch data with 76 Postgres RLS policies">
+<meta property="og:description" content="A forgotten WHERE clause should return zero rows, not another branch's data. Here is how I built that.">
+<meta property="og:url" content="https://osamahamad123.github.io/articles/multi-branch-rls.html">
+<meta property="og:image" content="https://osamahamad123.github.io/img/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="author" content="Osama Hamad">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-head"><div class="wrap">
+  <a class="brand" href="../">Osama <span>Hamad</span></a>
+  <nav class="nav" aria-label="Main"><a href="../#work">Work</a><a href="../#articles">Articles</a><a class="keep" href="../#contact">Contact</a></nav>
+</div></header>
+<main id="main" class="article"><div class="wrap">
+<a class="back" href="../#articles">← All case studies</a>
+<div class="kicker">Case study · PostgreSQL · Education Center</div>
+<h1>Isolating multi-branch data with 76 Postgres RLS policies</h1>
+<p class="byline">By Osama Hamad · <a href="https://github.com/OsamaHamad123/education-center">source code on GitHub</a></p>
+
+<p>Education Center is a management system I built for a tutoring centre with several branches: classes, weekly timetables, attendance, fees, teacher payroll, and portals for teachers and parents. It is a Next.js 16 app on PostgreSQL, in Arabic and right-to-left, built for phones first. The code is public.</p>
+<p>The most important rule in the whole product is short: <strong>a branch admin must never see or change another branch's data.</strong> At the same time, a super admin needs reports across all branches, and some teachers work in more than one branch. This article explains how I enforced that rule, and why I enforced it twice.</p>
+
+<figure>
+  <img src="../img/education-center.webp" width="1200" height="900" alt="Education Center: super-admin dashboard on desktop and the attendance screen on a phone, with demo data.">
+  <figcaption>The dashboard and the mobile attendance screen (seed demo data).</figcaption>
+</figure>
+
+<h2>Choosing how to split the data</h2>
+<p>I wrote the decision down as an architecture decision record before writing the schema. I compared four options: a database per branch, a schema per branch, one shared schema with a <code>branch_id</code> column checked only in the app, and the same shared schema with PostgreSQL Row Level Security (RLS) as a second wall.</p>
+<p>Separate databases give strong isolation, but cross-branch reports, shared teachers and moving a student to another branch all become painful, and every migration has to run once per branch. So I chose one schema with <code>branch_id</code> on every branch-owned table, checked in two places.</p>
+
+<h2>Wall one: the application</h2>
+<p>Every request builds a <code>TenantContext</code> on the server: the user, their role (super admin, branch admin or teacher), their branch and, for teachers, their teacher id. Every repository function takes this context as its first argument. For a branch admin, the branch always comes from their session, never from anything the browser sends.</p>
+<p>Every change goes through one pipeline: authenticate, check the permission, validate the input with Zod, open the tenant transaction, run the use case, and write an audit log in the same transaction. If any step fails, the whole thing rolls back.</p>
+<p>That is good, but it depends on every developer remembering every filter, forever. One missing <code>where branch_id = …</code> in one query, and data leaks. That is why there is a second wall.</p>
+
+<h2>Wall two: the database</h2>
+<p>RLS is enabled <em>and forced</em> on every branch-owned table. The migrations define <strong>76 policies on 27 tables</strong>. Only 5 tables have no RLS: three authentication tables and two rate-limit counters.</p>
+<p>Each request runs inside a helper called <code>withTenant</code>. It opens a transaction and stores the role, branch and teacher id as settings that the policies read:</p>
+<pre><code>select set_config('app.user_role', $role, true),
+       set_config('app.branch_id', $branch, true),
+       set_config('app.teacher_id', $teacher, true);</code></pre>
+<p>The last argument, <code>true</code>, matters. It makes the settings local to the transaction. With a connection pool, a session-wide setting could leak one user's branch into the next request that reuses the same connection.</p>
+<p>Small SQL helper functions read these settings and return null when they are missing. So a query that somehow runs outside <code>withTenant</code> has no role, and the policies return <strong>no rows</strong>. The system fails closed.</p>
+<p>The policies themselves say:</p>
+<ul>
+  <li><strong>Branch admin:</strong> read and write their own branch only.</li>
+  <li><strong>Super admin:</strong> read every branch, but write only when one branch is selected.</li>
+  <li><strong>Teacher:</strong> their own sessions and profile, and the classes and students of branches they are linked to. They can record attendance only for themselves, only for today's date in Cairo, and only while a centre setting allows it.</li>
+</ul>
+
+<h2>A role that cannot cheat</h2>
+<p>RLS is useless if the app connects as a role that skips it. The running app uses a database role with <code>NOBYPASSRLS</code> and no power to create databases or roles. Migrations, seeds and backups use a separate owner role. The app role gets its grants table by table, with no default privileges, so a new table stays invisible to the app until it has both a grant and policies.</p>
+<p>Foreign keys are not checked by RLS, so a row could in theory point to a row in another branch. For three relations (payments to invoices, make-up sessions to sessions, and scores to assessments) I used composite keys on <code>(id, branch_id)</code>, so the database itself refuses a cross-branch link.</p>
+
+<h2>A bug that failed safely</h2>
+<p>Not everything worked the first time. When I let a former branch read a student who had transferred away, two policies started calling each other: the students policy checked enrolments, and the enrolments policy checked students. PostgreSQL stopped with "stack depth limit exceeded".</p>
+<p>The good news: it failed closed. Every read errored, and nothing leaked. The fix was the standard one: the two helper functions run as their owner (<code>SECURITY DEFINER</code>) with a pinned <code>search_path</code>, do their own authorization, and return only a boolean or one id, so they cannot be used to pull rows out.</p>
+
+<h2>Proving it with tests</h2>
+<p>A security rule without a test is a hope. Every branch-owned table must have an isolation test before it counts as done. The tests connect as the app's real database role and check that a branch admin of branch A gets zero rows from branch B, <em>even through a deliberately unfiltered raw query</em>. That last part proves RLS is doing the work, not an application filter. They also check that writes carrying another branch's id are refused.</p>
+<p>Records from another branch come back as "not found", never "forbidden", so the app does not even reveal that they exist.</p>
+<p>The project has 730 tests in total: unit tests, integration tests on a real PostgreSQL database, and Playwright end-to-end tests on desktop and mobile.</p>
+
+<h2>What it bought</h2>
+<p>A forgotten filter now returns zero rows instead of another branch's data. Cross-branch reports, shared teachers and student transfers still stay simple, because it is one database and one schema. The rule every new table must follow is written down: enable and force RLS, add policies, add an isolation test.</p>
+
+<div class="article-foot">
+  <p><strong>Building a multi-tenant app on Supabase or PostgreSQL?</strong> I can design the policies and the tests that prove them. <a href="mailto:osamahamad665@gmail.com">Email me</a> or read the <a href="https://github.com/OsamaHamad123/education-center">code on GitHub</a>.</p>
+</div>
+</div></main>
+<footer class="site-foot"><div class="wrap">© 2026 Osama Hamad · <a href="../">Home</a></div></footer>
+</body>
+</html>

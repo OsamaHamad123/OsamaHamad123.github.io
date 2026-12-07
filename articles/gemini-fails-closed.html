@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A Gemini Vision pipeline that fails closed · Osama Hamad</title>
+<meta name="description" content="How a Python pipeline uses Gemini Vision to read product labels while the code makes every decision, and why timeouts, quota errors and bad answers never approve an image.">
+<link rel="canonical" href="https://osamahamad123.github.io/articles/gemini-fails-closed.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Osama Hamad">
+<meta property="og:title" content="A Gemini Vision pipeline that fails closed">
+<meta property="og:description" content="The model reads the label, the code decides, and an outage never approves an image.">
+<meta property="og:url" content="https://osamahamad123.github.io/articles/gemini-fails-closed.html">
+<meta property="og:image" content="https://osamahamad123.github.io/img/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="author" content="Osama Hamad">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-head"><div class="wrap">
+  <a class="brand" href="../">Osama <span>Hamad</span></a>
+  <nav class="nav" aria-label="Main"><a href="../#work">Work</a><a href="../#articles">Articles</a><a class="keep" href="../#contact">Contact</a></nav>
+</div></header>
+<main id="main" class="article"><div class="wrap">
+<a class="back" href="../#articles">← All case studies</a>
+<div class="kicker">Case study · Python · AI</div>
+<h1>A Gemini Vision pipeline that fails closed</h1>
+<p class="byline">By Osama Hamad · <a href="https://github.com/OsamaHamad123/product-image-automation-pipeline">source code on GitHub</a></p>
+
+<p>A grocery catalogue lives in a Google Sheet: row after row, each one a product with a brand, a size, sometimes a barcode, and no photo. My pipeline finds a clean product photo for every row, checks that it really is <em>that</em> product, and publishes it.</p>
+<p>"Really that product" is the hard part. The search results for "full-fat milk 1 L" happily include low-fat milk, a 2 L bottle, a six-pack, a competitor's brand, or an advert. A wrong photo on a shop page is worse than no photo, because a customer orders the wrong thing. So I built the pipeline around one rule: <strong>the model reads, the code decides, and when in doubt a person reviews.</strong></p>
+
+<figure>
+  <img src="../img/image-pipeline.webp" width="1200" height="900" alt="Pipeline diagram: Google Sheet, then search and scoring with Serper and Open Food Facts, then Gemini Vision reads the label and fails closed, then staff review in Laravel 11, then a white packshot on Cloudinary.">
+  <figcaption>From a sheet row to a published packshot. Gemini is one step, not the judge.</figcaption>
+</figure>
+
+<h2>Before the model: search and hard rules</h2>
+<p>For each row, the pipeline first parses the product's identity: brand, size, pack, variant and barcode (GTIN). It searches Google Images through Serper and Open Food Facts with at most four queries. Then it scores every candidate on brand, size, variant, pack and barcode.</p>
+<p>Some conflicts are <em>hard rejects</em>: a page title that names a competitor's brand, states another size or pack, or names a different variant, a stock or clipart image, or an image a reviewer already rejected. No AI call can bring those back. This keeps the expensive and less predictable step for the candidates that are already plausible.</p>
+
+<h2>What I ask Gemini, and what I don't</h2>
+<p>I send Gemini Vision up to four candidate images in one call, each resized to 1024 px and labelled "Image 1" to "Image 4". The prompt describes the target product and asks for a strict JSON schema per image:</p>
+<ul>
+  <li>the brand, variant and size text <strong>exactly as printed</strong> on the pack;</li>
+  <li>the pack count;</li>
+  <li>the kind of view: a clean front packshot, the back, a lifestyle photo, a shelf, a banner;</li>
+  <li>for brand, variant and size: "yes", "no" or "unsure".</li>
+</ul>
+<p>I never ask "should I publish this?" The model only reports what it sees. The code then turns those readings into a verdict. An image is a <strong>MATCH</strong> only if the brand is a clear yes, the view is a front packshot, nothing is a no, and the printed size, parsed by the same size parser the rest of the pipeline uses, agrees with the sheet. Any clear conflict is a <strong>MISMATCH</strong>. Everything else is <strong>UNSURE</strong>.</p>
+
+<h2>What "fails closed" means here</h2>
+<p>There is a fourth verdict: <strong>UNKNOWN</strong>. Every failure path ends there:</p>
+<ul>
+  <li>no API key;</li>
+  <li>a network error, or a timeout after the retry;</li>
+  <li>a quota error or server error that is still failing after one retry with backoff;</li>
+  <li>a safety block;</li>
+  <li>a reply that does not match the schema.</li>
+</ul>
+<p>UNKNOWN is never accepted downstream. A broken model call can delay an image, but it can never approve one.</p>
+<p>One check I like: if the reply numbers the images in a way that is not ours (a label of 0, a label out of range, or the same label twice), the <em>whole</em> reply is thrown away. Otherwise a reading could land on the wrong image, and a "yes" for image 2 could approve image 3.</p>
+<p>The API key travels in a request header, never in the URL, so it does not end up in logs.</p>
+
+<h2>A circuit breaker for bad days</h2>
+<p>When an AI service has an outage, a naive pipeline keeps calling it, burning time and quota on every row. Mine has a circuit breaker. After five UNKNOWN results in a row, it opens, and the pipeline stops calling Gemini. After a five-minute cool-down, it lets one trial call through. If that succeeds, it closes again. A worker that runs for hours recovers on its own when the service comes back.</p>
+<p>While the verifier is down, nothing is auto-published. Rows are marked as "verifier down", and the best candidate can still be pre-selected for a person to review.</p>
+
+<h2>Humans in the loop, and learning from them</h2>
+<p>Most decisions go to a review dashboard I built in Laravel 11. Staff approve, reject with a reason, or upload their own image. Rejections are remembered (by URL and by a perceptual hash of the image), so the same wrong picture does not come back in later searches.</p>
+<p>Auto-publishing exists, but it is <strong>off by default</strong>. It only applies to brands that have been switched on, and only when a long list of rules all pass: the top candidate is a MATCH, the source is trusted, the brand mapping is confirmed, the result is not from a relaxed search or a cache hit, and no other MATCH has a conflicting identity. Approved images become square white packshots with OpenCV and go to Cloudinary. The link is written back to the sheet through a MariaDB outbox that re-checks the row before every write.</p>
+
+<h2>Measured, not assumed</h2>
+<p>Changes to how images are chosen are tested by an offline evaluation that runs in CI with no network and no keys. It replays 63 realistic products with 370 candidate images against recorded model answers. The first version of the engine picked the right image for 39.7% of products and would have auto-published a wrong one for 55.6%. That number is why the current engine exists.</p>
+<p>The CI gate now requires, among other things:</p>
+<ul>
+  <li>zero wrong auto-publishes;</li>
+  <li>auto-publish precision of at least 98%;</li>
+  <li>a correct pick for at least 85% of products;</li>
+  <li>no auto-picks at all while Gemini is down.</li>
+</ul>
+<p>Turning auto-publish on for a real brand needs more: at least 98% precision on a real labelled set, with a statistical lower bound of 95%, and two weeks of reviews with at most 2% wrong picks.</p>
+
+<h2>The lesson</h2>
+<p>Vision models are very good at reading labels. They are not a place to put your business rules. Ask the model for facts, decide in code you can test, and make every failure path end in "a person will look at this". That is what lets the pipeline run unattended without publishing something wrong.</p>
+
+<div class="article-foot">
+  <p><strong>Want AI in your app without surprises?</strong> I build pipelines where the model helps and the code stays in charge. <a href="mailto:osamahamad665@gmail.com">Email me</a> or read the <a href="https://github.com/OsamaHamad123/product-image-automation-pipeline">code on GitHub</a>.</p>
+</div>
+</div></main>
+<footer class="site-foot"><div class="wrap">© 2026 Osama Hamad · <a href="../">Home</a></div></footer>
+</body>
+</html>

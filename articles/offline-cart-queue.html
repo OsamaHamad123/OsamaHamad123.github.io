@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>An offline cart queue that survives an app kill · Osama Hamad</title>
+<meta name="description" content="How I keep every cart change in a Flutter shopping app when the network drops or the OS kills the app: optimistic UI, a persisted mutation queue and replay on reconnect.">
+<link rel="canonical" href="https://osamahamad123.github.io/articles/offline-cart-queue.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Osama Hamad">
+<meta property="og:title" content="An offline cart queue that survives an app kill">
+<meta property="og:description" content="Optimistic UI, a persisted mutation queue and replay on reconnect, from a Flutter super app live on both stores.">
+<meta property="og:url" content="https://osamahamad123.github.io/articles/offline-cart-queue.html">
+<meta property="og:image" content="https://osamahamad123.github.io/img/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="author" content="Osama Hamad">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-head"><div class="wrap">
+  <a class="brand" href="../">Osama <span>Hamad</span></a>
+  <nav class="nav" aria-label="Main"><a href="../#work">Work</a><a href="../#articles">Articles</a><a class="keep" href="../#contact">Contact</a></nav>
+</div></header>
+<main id="main" class="article"><div class="wrap">
+<a class="back" href="../#articles">← All case studies</a>
+<div class="kicker">Case study · Flutter · Boulevard</div>
+<h1>An offline cart queue that survives an app kill</h1>
+<p class="byline">By Osama Hamad · Flutter developer</p>
+
+<p>Boulevard is a UAE super app I work on as the sole Flutter developer. It has about 13 services, from grocery and restaurants to beauty and medical, and they all share one cart. That makes the cart the most important screen in the app. If a user adds five items and one of them quietly disappears, they lose trust, and the business loses an order.</p>
+<p>Phones lose the network all the time: in a lift, in a car park, on a weak Wi-Fi. And the operating system can kill an app in the background at any moment to free memory. So I built the cart around one rule: <strong>a change the user made is never lost</strong>, even if the network is gone and the app is killed before it comes back.</p>
+
+<figure>
+  <img src="../img/offline-cart.webp" width="1200" height="900" alt="Diagram: user taps Add to cart, the change goes to a local mutation queue, the queue stays on disk when the app is killed or offline, pending changes are replayed on reconnect, and the server cart is back in sync.">
+  <figcaption>The flow: the UI updates at once, the change is saved on the device, and it is sent to the server when it can be.</figcaption>
+</figure>
+
+<h2>The naive version and why it fails</h2>
+<p>The simple way to build a cart is: the user taps "Add", the app calls the API, shows a spinner, and updates the screen when the server answers. This has three problems.</p>
+<ol>
+  <li><strong>It feels slow.</strong> Every tap waits for a round trip.</li>
+  <li><strong>It fails loudly offline.</strong> The user sees an error and has to try again.</li>
+  <li><strong>It loses work silently.</strong> If the request is in flight when the app is killed, the change is simply gone. Nobody gets an error. The item is just not in the cart next time.</li>
+</ol>
+<p>The third one is the dangerous one, because nobody reports it as a bug. Users just think the app is unreliable.</p>
+
+<h2>The pattern: write locally first, sync later</h2>
+<p>The fix is to separate "the user changed the cart" from "the server knows about it". The pattern is the same idea many offline-first apps use, applied to a cart. Here it is in general terms:</p>
+<ol>
+  <li><strong>Optimistic UI.</strong> When the user taps "Add to cart", the screen updates immediately. No spinner.</li>
+  <li><strong>A local mutation queue.</strong> The change is written to a queue on the device, as a small record of what happened ("add item X, quantity 2"), not as a copy of the whole cart. Changes keep their order.</li>
+  <li><strong>The queue lives on disk.</strong> It is persisted, not kept only in memory, so it is still there after the OS kills the app or the user restarts the phone.</li>
+  <li><strong>Replay.</strong> When the app is online again, it sends the pending changes to the server in order, and removes each one only after the server has accepted it.</li>
+  <li><strong>Back in sync.</strong> After the queue is empty, the app trusts the server's cart again, so prices, stock and offers come from the backend, not from old local data.</li>
+</ol>
+<p>The user's experience is simple: the cart always shows what they did. The hard part is hidden in the queue.</p>
+
+<h2>The details that make or break it</h2>
+<p>A queue like this is easy to sketch and easy to get subtly wrong. These are the questions I always design for. I can't share the client's code, but my own open-source app, <a href="https://github.com/OsamaHamad123/yawmi">Daab</a>, uses a similar persisted sync queue, and its rules are public, so I use it as the example here.</p>
+<ul>
+  <li><strong>Order.</strong> "Remove item" must never be replayed before the "add item" it undoes. In Daab, the order comes from a counter saved on the device, not from the wall clock, because a user can change the phone's time.</li>
+  <li><strong>Which errors to retry.</strong> A timeout or a server error means "try again later". A validation error means "this change will never succeed". Retrying the second kind forever blocks every change behind it. Daab retries network, rate-limit and server errors with backoff, and moves permanent errors out of the queue.</li>
+  <li><strong>Never drop silently.</strong> A change the server rejected for good is kept aside where it can be shown, not deleted. Losing it quietly is exactly the bug the queue exists to prevent.</li>
+  <li><strong>No lost wake-ups.</strong> If a new change arrives while the queue is already sending, the sender must loop again instead of waiting for the next trigger.</li>
+  <li><strong>The right user.</strong> If someone signs out and another account signs in, the first user's pending changes must not be sent as the second user.</li>
+</ul>
+
+<h2>How I keep it from breaking later</h2>
+<p>Code like this is easy to break with a small, innocent-looking change months later. In Boulevard, it lives in a codebase with about 4,900 automated tests and more than 70 CI guard scripts. They run in CI, and releases go to the stores through Codemagic and Fastlane, so a change has to pass the checks before it reaches users.</p>
+<p>The cart is only one of the reliability pieces in the app. Others include certificate pinning, Firebase App Check, parsing large JSON responses off the main thread, and tracking p95 startup and frame times against budgets.</p>
+
+<h2>When you need this</h2>
+<p>You don't need a mutation queue for every screen. A settings page can just show an error. But anywhere the user does real work that you would hate to lose, such as a cart, a form, a field report or a daily log, writing locally first is worth it. Users never notice it. That is the point: they just notice that the app never forgets what they did.</p>
+
+<div class="article-foot">
+  <p><strong>Need an app that works on a bad network?</strong> I build offline-first Flutter apps and publish them to both stores. <a href="mailto:osamahamad665@gmail.com">Email me</a> or see <a href="../#work">more of my work</a>.</p>
+</div>
+</div></main>
+<footer class="site-foot"><div class="wrap">© 2026 Osama Hamad · <a href="../">Home</a></div></footer>
+</body>
+</html>

@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+Disallow: /_preview/
+Sitemap: https://osamahamad123.github.io/sitemap.xml
