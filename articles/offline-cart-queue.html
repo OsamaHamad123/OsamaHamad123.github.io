@@ -29,7 +29,7 @@
 <h1>An offline cart queue that survives an app kill</h1>
 <p class="byline">By Osama Hamad · Flutter developer</p>
 
-<p>Boulevard is a UAE super app I work on as the sole Flutter developer. It has about 13 services, from grocery and restaurants to beauty and medical, and they all share one cart. That makes the cart the most important screen in the app. If a user adds five items and one of them quietly disappears, they lose trust, and the business loses an order.</p>
+<p>Boulevard is a UAE super app I work on as a mobile developer. It has about 13 services, from grocery and restaurants to beauty and medical, and they all share one cart. That makes the cart the most important screen in the app. If a user adds five items and one of them quietly disappears, they lose trust, and the business loses an order.</p>
 <p>Phones lose the network all the time: in a lift, in a car park, on a weak Wi-Fi. And the operating system can kill an app in the background at any moment to free memory. So I built the cart around one rule: <strong>a change the user made is never lost</strong>, even if the network is gone and the app is killed before it comes back.</p>
 
 <figure>
@@ -68,7 +68,7 @@
 </ul>
 
 <h2>How I keep it from breaking later</h2>
-<p>Code like this is easy to break with a small, innocent-looking change months later. In Boulevard, it lives in a codebase with about 4,900 automated tests and more than 70 CI guard scripts. They run in CI, and releases go to the stores through Codemagic and Fastlane, so a change has to pass the checks before it reaches users.</p>
+<p>Code like this is easy to break with a small, innocent-looking change months later. In Boulevard, it lives in a codebase with thousands of automated tests and more than 70 CI guard scripts. They run in CI, and releases go to the stores through Codemagic and Fastlane, so a change has to pass the checks before it reaches users.</p>
 <p>The cart is only one of the reliability pieces in the app. Others include certificate pinning, Firebase App Check, parsing large JSON responses off the main thread, and tracking p95 startup and frame times against budgets.</p>
 
 <h2>When you need this</h2>
